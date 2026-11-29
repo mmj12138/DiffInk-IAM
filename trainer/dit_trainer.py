@@ -28,6 +28,7 @@ def train_dit_one_epoch(dit, vae, train_loader, optimizer, scheduler, epoch, num
     cond_drop_prob = 0.1
 
     steps_per_epoch = len(train_loader)
+    epoch_totals = {'mse':0.0,'ctc_diagnostic':0.0,'style_diagnostic':0.0}
     for i, batch in tqdm(enumerate(train_loader), desc=f"Epoch {epoch + 1}", unit="batch"):
         data, mask, text_idx, char_points_idx, writer_id = batch
         data, mask, text_idx, writer_id = data.to(device), mask.to(device), text_idx.to(device), writer_id.to(device)
@@ -91,6 +92,9 @@ def train_dit_one_epoch(dit, vae, train_loader, optimizer, scheduler, epoch, num
         mse_loss = reduce_loss(mse_loss)
         ctc_loss = reduce_loss(ctc_loss)
         style_loss = reduce_loss(style_loss)
+        epoch_totals['mse'] += mse_loss.detach().item()
+        epoch_totals['ctc_diagnostic'] += ctc_loss.detach().item()
+        epoch_totals['style_diagnostic'] += style_loss.detach().item()
 
         if is_main_process():
             ddp_print(f"Epoch [{epoch + 1}/{num_epochs}], Current_lr: {current_lr:.6f}, "
@@ -104,6 +108,8 @@ def train_dit_one_epoch(dit, vae, train_loader, optimizer, scheduler, epoch, num
                 "CTC_loss": ctc_loss.item(),
                 "Style_loss": style_loss.item()
             }, step=global_step)
+
+    return {**{key:value/max(1,steps_per_epoch) for key,value in epoch_totals.items()},'batches':steps_per_epoch}
 
 
 def tune_dit_one_epoch(dit, vae, train_loader, optimizer, scheduler, epoch, num_epochs, device):
@@ -346,7 +352,10 @@ def save_diffink_svg(recon, seq_len, filename):
     print("SVG saved:", filename, "strokes:", len(paths), flush=True)
 
 
-def infer_diffink(dit, vae, val_loader, device, save_path):
+def infer_diffink(dit, vae, val_loader, device, save_path, coordinate_multiplier=1.0):
+    import math
+    if not math.isfinite(coordinate_multiplier) or coordinate_multiplier<=0:
+        raise ValueError('coordinate_multiplier must be finite and positive')
     dit.eval()
     vae.eval()
     vae = vae.module if hasattr(vae, 'module') else vae
@@ -407,7 +416,10 @@ def infer_diffink(dit, vae, val_loader, device, save_path):
 
                 # 生成样本
                 recon = sample_from_params(params, temp=0.1, max_seq_len=seq_len, greedy=True)  # T 5
-                plot_line_cv2_new(data[i], save_path=f"{save_path}/gt_{sample_number}.png", canvas_height=256,
+                # Invert only the fixed input multiplier, keeping inference itself unchanged.
+                gt=data[i,:,:seq_len].detach().cpu().numpy().T.copy()
+                gt[:,:2]/=coordinate_multiplier;recon[:,:2]/=coordinate_multiplier
+                plot_line_cv2_new(gt, save_path=f"{save_path}/gt_{sample_number}.png", canvas_height=256,
                                   padding=20, line_thickness=2, max_dist=200)
                 plot_line_cv2_new(recon, save_path=f"{save_path}/recon_{sample_number}.png", canvas_height=256,
                                   padding=20, line_thickness=2, max_dist=200)

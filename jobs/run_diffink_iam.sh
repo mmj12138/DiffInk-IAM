@@ -16,5 +16,7 @@ set -euo pipefail
 export DIFFINK_ROOT="${DIFFINK_ROOT:-/storage/homefs/mj24z011/DiffInk-IAM}"
 source "$DIFFINK_ROOT/jobs/setup_env.sh"
 
-python val_dit_iam.py --config configs/dit_val_iam.yaml
+args=(--config "${CONFIG:-configs/dit_val_iam.yaml}")
+if [ -n "${CHECKPOINT:-}" ]; then args+=(--checkpoint "$CHECKPOINT"); fi
+python -u val_dit_iam.py "${args[@]}"
 
