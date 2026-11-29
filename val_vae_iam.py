@@ -296,7 +296,7 @@ def main():
         if not np.isclose(coordinate_multiplier,trained_multiplier):
             raise ValueError('Checkpoint/data coordinate multiplier mismatch')
         # Original 200-point filter remains disabled.
-        keys=sorted((key for key in hf if len(hf[key]['line_text'].asstr()[()])>=2),key=lambda key:len(hf[key]['point_seq']),reverse=True)
+        keys=sorted((key for key in hf if len(hf[key]['line_text'].asstr(encoding='utf-8')[()])>=2),key=lambda key:len(hf[key]['point_seq']),reverse=True)
         if args.sample_keys:
             requested=list(dict.fromkeys(args.sample_keys))
             invalid=[key for key in requested if key not in keys]
@@ -306,7 +306,7 @@ def main():
         if not keys:raise ValueError('No eligible samples')
         for index,key in enumerate(keys):
             group=hf[key];seq=group['point_seq'][:];n=len(seq)
-            text=group['line_text'].asstr()[()];writer=group['writer_id'].asstr()[()]
+            text=group['line_text'].asstr(encoding='utf-8')[()];writer=group['writer_id'].asstr(encoding='utf-8')[()]
             if set(text)-vocab.keys():raise ValueError(f'{key}: reference contains unknown characters')
             info=prefix_info(seq,group['char_points_idx'][:],text)
             info.update(index=index,key=key,writer_id=writer)

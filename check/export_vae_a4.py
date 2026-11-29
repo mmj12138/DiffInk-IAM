@@ -124,13 +124,12 @@ def main():
     parser.add_argument('--target-height-mm',type=float,default=10)
     parser.add_argument('--line-gap-mm',type=float,default=7)
     parser.add_argument('--pair-gap-mm',type=float,default=12)
-    parser.add_argument('--max-pairs-per-page',type=int,default=5)
     parser.add_argument('--stroke-width-mm',type=float,default=.3)
     parser.add_argument('--preview',action='store_true')
     args=parser.parse_args()
     if args.limit is None:args.limit=len(args.sample_keys) if args.sample_keys else 3
     positives=[args.page_width_mm,args.page_height_mm,args.margin_mm,args.target_height_mm,args.stroke_width_mm]
-    if not all(np.isfinite(v) and v>0 for v in positives) or args.limit<1 or args.max_pairs_per_page<1:
+    if not all(np.isfinite(v) and v>0 for v in positives) or args.limit<1:
         parser.error('Dimensions and counts must be positive')
     if not all(np.isfinite(v) and v>=0 for v in [args.line_gap_mm,args.pair_gap_mm,args.max_dtw]):
         parser.error('Gaps and max DTW must be nonnegative')
@@ -143,6 +142,10 @@ def main():
     except ImportError:parser.error('PDF dependency missing: pip install reportlab')
     if args.preview and not shutil.which('pdftoppm'):parser.error('--preview requires pdftoppm (Poppler)')
     pairs=load_pairs(args.input,args.sample_keys,args.max_dtw,args.limit)
+    # Keep each writer's selected lines together, preserving their relative order.
+    # Unknown identities get separate pages rather than being assumed identical.
+    writer_key=lambda pair:pair['row'].get('writer_id') or ('unknown:'+pair['row']['key'])
+    pairs.sort(key=writer_key)
     max_width=max(float((p['hi']-p['lo'])[0]) for p in pairs)
     max_height=max(float((p['hi']-p['lo'])[1]) for p in pairs)
     median_height=float(np.median([p['gt_height'] for p in pairs]))
@@ -154,15 +157,21 @@ def main():
               (room_h-args.line_gap_mm)/(2*max_height))
     if scale<=0:raise ValueError('Page too short for a pair')
     args.output.mkdir(parents=True);(args.output/'pages').mkdir();(args.output/'individual').mkdir()
-    pages=[];metadata=[];calibration=[];cursor=margin+args.stroke_width_mm/2;pair_count=0
+    pages=[];metadata=[];calibration=[];cursor=margin+args.stroke_width_mm/2;previous_writer=None
     for pair_number,pair in enumerate(pairs,1):
-        span=(pair['hi']-pair['lo'])*scale;needed=2*span[1]+args.line_gap_mm
-        if not pages or pair_count>=args.max_pairs_per_page or cursor+needed>height-margin-args.stroke_width_mm/2:
-            pages.append([]);cursor=margin+args.stroke_width_mm/2;pair_count=0
+        span=(pair['hi']-pair['lo'])*scale
+        # Equal-width pair slots preserve the same local XY reference for both curves.
+        side_by_side=2*span[0]+args.line_gap_mm<=room_w
+        arrangement='side_by_side' if side_by_side else 'stacked'
+        needed=span[1] if side_by_side else 2*span[1]+args.line_gap_mm
+        writer=writer_key(pair)
+        if not pages or writer!=previous_writer or cursor+needed>height-margin-args.stroke_width_mm/2:
+            pages.append([]);cursor=margin+args.stroke_width_mm/2
+        previous_writer=writer
         page_id=f'page_{len(pages):03d}';pair_id=f'pair_{pair_number:03d}'
-        x_origin=margin+args.stroke_width_mm/2
         for index,sample_type in enumerate(('GT','VAE_RECON')):
-            y_origin=cursor+index*(span[1]+args.line_gap_mm)
+            x_origin=margin+args.stroke_width_mm/2+(index*(span[0]+args.line_gap_mm) if side_by_side else 0)
+            y_origin=cursor+(0 if side_by_side else index*(span[1]+args.line_gap_mm))
             placed=[np.column_stack((x_origin+(s[:,0]-pair['lo'][0])*scale,
                                       y_origin+(pair['hi'][1]-s[:,1])*scale)) for s in pair['strokes'][index]]
             isolated=sum(len(s)==1 for s in placed)
@@ -176,7 +185,7 @@ def main():
             individual=f'individual/{sample_id}.svg'
             (args.output/individual).write_text(svg_document(width,height,[(sample_id,placed)],args.stroke_width_mm))
             row=pair['row'];metadata.append(dict(page_id=page_id,sample_id=sample_id,pair_id=pair_id,
-                sample_type=sample_type,writer_id=row.get('writer_id',''),text=row.get('text',''),
+                sample_type=sample_type,arrangement=arrangement,writer_id=row.get('writer_id',''),text=row.get('text',''),
                 source_line_id=row['key'],source_file=pair['evaluation'].get('input',''),
                 svg_file=f'pages/{page_id}.svg',individual_svg=individual,
                 x_mm=float(lo[0]),y_mm=float(lo[1]),width_mm=float(hi[0]-lo[0]),height_mm=float(hi[1]-lo[1]),
@@ -184,7 +193,7 @@ def main():
                 source_report=pair['source_report'],source_npy=pair['npy_paths'][index],
                 checkpoint=pair['evaluation']['checkpoint'],rejected_jump_segments=pair['rejected'][index],
                 isolated_dot_paths=isolated))
-        cursor+=needed+args.pair_gap_mm;pair_count+=1
+        cursor+=needed+args.pair_gap_mm
     for index,groups in enumerate(pages,1):
         page_id=f'page_{index:03d}'
         for point_id,x,y in [('top_left',10,10),('top_right',width-10,10),
@@ -200,6 +209,9 @@ def main():
     notes={'page_width_mm':width,'page_height_mm':height,'global_mm_per_coordinate_unit':scale,
            'target_median_gt_height_mm':args.target_height_mm,'actual_median_gt_height_mm':median_height*scale,
            'coordinate_policy':'Saved original normalized XY -> fixed isotropic mm/unit scale; Y flipped downward; not calibrated physical IAM units. GT/recon share pair origin and global scale.',
+           'pair_layout':'GT left/reconstruction right when two equal-width pair slots plus line_gap_mm fit; otherwise GT above/reconstruction below. Same local XY reference and global scale; no extra shrinking to force side-by-side.',
+           'writer_layout':'One writer per page; a writer continues onto additional pages when full; missing writer IDs get separate pages.',
+           'page_writer_ids':{f'page_{i:03d}':sorted({r['writer_id'] for r in metadata if r['page_id']==f'page_{i:03d}'}) for i in range(1,len(pages)+1)},
            'trajectory_policy':'Complete saved arrays; no penultimate-character cropping; column 2 connects to next point; isolated dots are 0.02 mm round-capped paths.',
            'jump_policy':'Legacy SVG rule: height 256 px, padding 20 px, integer-pixel segment distance <200; applied without character truncation. Rejected counts in metadata.csv.',
            'pdf_dependency':'reportlab; PDF and SVG use the same placed path coordinates; print at 100% actual size.',

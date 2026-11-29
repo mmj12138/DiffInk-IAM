@@ -16,5 +16,9 @@ set -euo pipefail
 export DIFFINK_ROOT="${DIFFINK_ROOT:-/storage/homefs/mj24z011/DiffInk-IAM}"
 source "$DIFFINK_ROOT/jobs/setup_env.sh"
 
-python val_dit.py
+if [ -n "${CONFIG:-}" ]; then
+    python val_dit_iam.py --config "$CONFIG"
+else
+    python val_dit.py
+fi
 

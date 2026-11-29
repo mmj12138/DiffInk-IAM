@@ -1,4 +1,7 @@
 import argparse
+import json
+from pathlib import Path
+import numpy as np
 
 import os
 import torch
@@ -88,7 +91,23 @@ def val_diffink(config_path="./configs/dit_val_iam.yaml"):
 
     # 开始测试
     output_path = config_dict.get("output_base", './')
-    infer_diffink(dit, vae, val_loader, device, f'{output_path}/step_20_cfg_1')
+    result_path = Path(infer_diffink(dit, vae, val_loader, device, f'{output_path}/step_20_cfg_1'))
+    # This loader is sequential; preserve exact H5 identity rather than guessing from writer order.
+    samples=[]
+    for index, sorted_index in enumerate(dataset.sorted_indices):
+        key=dataset.keys[int(sorted_index)];group=dataset.hf[key]
+        seq=group['point_seq'][:]
+        np.save(result_path/f'gt_{index}.npy',seq)
+        samples.append({'index':index,'key':key,'writer_id':group['writer_id'][()].decode('utf-8'),
+                        'text':group['line_text'][()].decode('utf-8'),'points':len(seq),
+                        'gt_npy':f'gt_{index}.npy','recon_npy':f'recon_{index}.npy',
+                        'recon_svg':f'recon_{index}.svg'})
+    (result_path/'source_samples.json').write_text(json.dumps({'generation':'DiT prefix continuation, not VAE reconstruction',
+        'prefix_ratio':0.3,'sampling_timesteps':20,'cfg_scale':1.0,'source_h5':config_dict['val_file'],
+        'vae_checkpoint':config_dict['vae_model_path'],'dit_checkpoint':config_dict['dit_resume_ckpt'],
+        'config':config_dict,'samples':samples},ensure_ascii=False,indent=2))
+    dataset.hf.close()
+    print('Results:',result_path,flush=True)
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
