@@ -46,7 +46,27 @@ Download the dataset and pretrained weights from [Google Drive](https://drive.go
 
 ### IAM preparation
 
-Prepare segmented IAM JSON with `python -m prepare.iam`; see [prepare/README.md](prepare/README.md) for input requirements and split commands.
+The training data preparer needs two sets of inputs.
+
+- IAM-OnDB's `lineStrokes-all.tar.gz` and form-to-writer metadata `forms.txt` (also distributed as `form.txt`).
+- The four Character Queries ground-truth files in one directory. Use `trainset_segmented.json`, `testset_v_segmented.json`, `testset_t_segmented.json`, and `testset_f_segmented.json`. [Character Queries on GitHub](https://github.com/jungomi/character-queries)
+
+```bash
+python -m prepare.iam_training \
+  --archive datas/iam_raw/lineStrokes-all.tar.gz \
+  --annotations datas/iam_raw/character-queries-annotations \
+  --forms datas/iam_raw/forms.txt \
+  --output datas/iam_train_no_rdp \
+  --no-rdp
+```
+
+Run the command from the repository root with a new output directory. The original Character Queries script joins the published character annotations to the stroke archive and writes one JSON per annotated line. DiffInk-IAM then attaches IAM writer IDs, cleans and normalizes the trajectories, and writes writer-disjoint `train.h5`, `val.h5`, and `test.h5`. It reads the HDF5 files back for validation and writes `text.json`, `writers.json`, `splits.json`, and `report.json`. The training splits are determined by writer ID with seed 42.
+
+Omit `--no-rdp` for the RDP variant with default epsilon 0.05. To reproduce the scaled no-RDP train and validation files, use `--no-rdp --coordinate-multiplier 0.25 --write-splits train val` with a separate output directory.
+
+To keep the intermediate JSON for inspection, run `python -m prepare.iam_raw` with the same three input flags and a new `--output` directory. Pass that directory to `python -m prepare.iam_training --input` to build HDF5 from the saved JSON. Manual annotation review is optional.
+
+The commands above invoke the unmodified [Character Queries converter](prepare/third_party/character-queries/convert_gt.py) through [prepare/iam_raw.py](prepare/iam_raw.py). The converter and its required modules are included under the upstream [MIT license](prepare/third_party/character-queries/LICENSE.md) from revision `2c4ca3d59ea787cd612ba57852cc0d8233028a72`. The local `dataset/__init__.py` only marks the package so that the converter can import the vendored point types without importing the upstream training stack.
 
 ### Training
 

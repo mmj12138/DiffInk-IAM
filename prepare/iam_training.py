@@ -5,11 +5,13 @@ import json
 import random
 from collections import Counter
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import h5py
 import numpy as np
 
 from .iam import convert_line
+from .iam_raw import add_raw_arguments, convert_archive
 
 
 NORMALIZATIONS = {
@@ -94,7 +96,8 @@ def check_record(seq, ends, text):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--input', type=Path, default=Path('datas/iam'))
+    parser.add_argument('--input', type=Path, help='Directory with enriched JSONs (default: datas/iam)')
+    add_raw_arguments(parser)
     parser.add_argument('--output', type=Path)
     parser.add_argument('--no-rdp', action='store_true', help='Disable simplification and keep every original trajectory point')
     parser.add_argument('--normalization', choices=['arc_y','point_y'], default='arc_y')
@@ -105,6 +108,9 @@ def main():
     parser.add_argument('--test-writers', type=int, default=25)
     parser.add_argument('--val-writers', type=int, default=20)
     args = parser.parse_args()
+    raw_inputs = (args.archive, args.annotations, args.forms)
+    if any(raw_inputs) and (args.input is not None or not all(raw_inputs)):
+        parser.error('Raw preparation requires --archive, --annotations and --forms together, without --input')
     if not np.isfinite(args.coordinate_multiplier) or args.coordinate_multiplier<=0:
         parser.error('--coordinate-multiplier must be finite and positive')
     if args.output is None:
@@ -113,10 +119,23 @@ def main():
         raise FileExistsError(f'Choose a new output directory: {args.output}')
     if not np.isfinite(args.epsilon) or args.epsilon < 0:
         parser.error('--epsilon must be finite and nonnegative')
-    normalization_description = NORMALIZATIONS[args.normalization]
-    paths = sorted(args.input.rglob('*.json'))
-    if not paths:
+    source = args.input if args.input is not None else Path('datas/iam')
+    if args.archive is None and not any(source.rglob('*.json')):
         parser.error('No input JSON files')
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix='diffink-iam-', dir=args.output.parent) as staging:
+        if args.archive is not None:
+            source = Path(staging) / 'lines'
+            count = convert_archive(*raw_inputs, source)
+            print(f'Converted {count} annotated IAM lines', flush=True)
+        output = Path(staging) / 'training'
+        prepare_training(args, source, output)
+        output.rename(args.output)
+
+
+def prepare_training(args, source, output):
+    normalization_description = NORMALIZATIONS[args.normalization]
+    paths = sorted(source.rglob('*.json'))
     records, excluded, seen = [], [], set()
     for number,path in enumerate(paths,1):
         raw = path.read_bytes()
@@ -124,7 +143,7 @@ def main():
         segments = data['gt_segmentation']['segments']
         missing = [i for i,s in enumerate(segments) if not s.get('inkRanges') and not s['substring'].isspace()]
         reason = 'nonspace_missing_ink' if missing else ('unresolved_text_mismatch' if ''.join(s['substring'] for s in segments)!=data['text'] else None)
-        relative = path.relative_to(args.input).as_posix()
+        relative = path.relative_to(source).as_posix()
         if reason:
             excluded.append({'source':relative,'reason':reason})
             continue
@@ -158,9 +177,9 @@ def main():
         raise ValueError(f'Held-out characters not covered by training vocabulary: {oov}; no outputs written')
     for record in records:
         record['seq'][:,:2]*=args.coordinate_multiplier
-    args.output.mkdir(parents=True)
+    output.mkdir()
     for split in args.write_splits:
-        with h5py.File(args.output/f'{split}.h5','w') as hf:
+        with h5py.File(output/f'{split}.h5','w') as hf:
             hf.attrs['coordinate_multiplier']=args.coordinate_multiplier
             hf.attrs['normalization'] = normalization_description
             hf.attrs['rdp_enabled'] = not args.no_rdp
@@ -181,10 +200,10 @@ def main():
                 g.create_dataset('pre_rdp_point_indices',data=r['kept'],dtype='int32')
                 for field in ['source','source_sha256','original_points','coordinate_scale']:
                     g.attrs[field]=r[field]
-    write_json(args.output/'text.json',vocabulary)
-    write_json(args.output/'writers.json',writers)
+    write_json(output/'text.json',vocabulary)
+    write_json(output/'writers.json',writers)
     metadata = [{k:v for k,v in r.items() if k not in ['seq','ends','kept']} for r in records]
-    write_json(args.output/'splits.json',{'seed':args.seed,'writers':writers,'samples':metadata})
+    write_json(output/'splits.json',{'seed':args.seed,'writers':writers,'samples':metadata})
     stats = {}
     for split in writers:
         subset = [r for r in records if r['split']==split]
@@ -205,7 +224,7 @@ def main():
     # Verify actual saved HDF5 files, not only in-memory data.
     actual_writers = {}
     for split in args.write_splits:
-        with h5py.File(args.output/f'{split}.h5','r') as hf:
+        with h5py.File(output/f'{split}.h5','r') as hf:
             if len(hf)!=stats[split]['lines']: raise ValueError('Written count mismatch')
             actual_writers[split]=set()
             for g in hf.values():
@@ -230,7 +249,7 @@ def main():
                'loader_policy':'at least 2 text characters; max 2000 points for training; 200 point minimum disabled',
                'normalization_status':'explicit_line_adaptation_recorded',
                'training_started':False}
-    write_json(args.output/'report.json',summary)
+    write_json(output/'report.json',summary)
     print(json.dumps({k:v for k,v in summary.items() if k!='excluded'},ensure_ascii=False,indent=2))
 
 
