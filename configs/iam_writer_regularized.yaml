@@ -1,0 +1,24 @@
+# Same split and learning rate as iam_recognizers.yaml; writer-only experiment.
+# Compare the combined regularization recipe first; isolate factors if useful.
+task: writer
+data_files:
+- ./datas/iam_train_no_rdp_scaled/train.h5
+- ./datas/iam_train_no_rdp_scaled/val.h5
+text_file: ./datas/iam_train_no_rdp_scaled/text.json
+coordinate_multiplier: 0.25
+seed: 42
+val_fraction: 0.2
+hidden_dims: [128, 256, 384]
+batch_size: 16
+num_epochs: 100
+lr: 0.00005
+min_lr: 0.000001
+weight_decay: 0.001
+writer_dropout: 0.3
+label_smoothing: 0.05
+balance_writers: true
+writer_augmentation:
+  scale_range: [0.95, 1.05]
+  translation: 0.005
+patience: 20
+output_base: ./outputs/iam_recognizers_regularized

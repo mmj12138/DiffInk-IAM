@@ -45,7 +45,8 @@ class TrajectoryRecognizer(nn.Module):
                                   config['ocr_num_heads'], config['ocr_num_layers'],
                                   len(characters) + 1)
         elif task == 'writer':
-            self.head = StableWriter(dims[-1], len(writers))
+            self.head = StableWriter(dims[-1], len(writers),
+                                     dropout=config.get('writer_dropout', 0.1))
         else:
             raise ValueError(task)
 

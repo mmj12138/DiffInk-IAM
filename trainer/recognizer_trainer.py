@@ -1,6 +1,6 @@
 """Shared independent OCR/writer training, with a reproducible within-writer split."""
 import argparse
-from collections import defaultdict
+from collections import Counter, defaultdict
 import hashlib
 import json
 from pathlib import Path
@@ -11,7 +11,7 @@ import h5py
 import numpy as np
 import torch
 from torch import nn
-from torch.utils.data import Dataset, DataLoader
+from torch.utils.data import Dataset, DataLoader, WeightedRandomSampler
 import yaml
 
 from model.recognizer import TrajectoryRecognizer
@@ -80,9 +80,10 @@ def build_split(config):
 
 
 class Lines(Dataset):
-    def __init__(self, rows):
+    def __init__(self, rows, augmentation=None):
         self.rows = rows
         self.handles = {}
+        self.augmentation = augmentation
 
     def __len__(self):
         return len(self.rows)
@@ -94,6 +95,14 @@ class Lines(Dataset):
         x = np.asarray(self.handles[row['file']][row['key']]['point_seq'], dtype=np.float32)
         if x.shape != (row['points'], 5) or not np.isfinite(x).all():
             raise ValueError('Invalid trajectory: ' + row['key'])
+        if self.augmentation:
+            # Tiny whole-line transforms only: preserve order, strokes and
+            # local smoothness. Bounds are in the input coordinate units.
+            x = x.copy()
+            scale = np.random.uniform(*self.augmentation['scale_range'])
+            shift = np.random.uniform(-self.augmentation['translation'],
+                                      self.augmentation['translation'], size=2)
+            x[:, :2] = x[:, :2] * scale + shift
         return torch.from_numpy(x), row
 
     def close(self):
@@ -103,6 +112,24 @@ class Lines(Dataset):
 
 def collate(rows):
     return list(zip(*rows))
+
+
+def make_loaders(config, split, task):
+    augmentation = config.get('writer_augmentation') if task == 'writer' else None
+    datasets = {part: Lines(split[part], augmentation if part == 'train' else None)
+                for part in ('train', 'val')}
+    sampler = None
+    if task == 'writer' and config.get('balance_writers', False):
+        counts = Counter(row['writer_id'] for row in split['train'])
+        weights = [1.0 / counts[row['writer_id']] for row in split['train']]
+        # Equal expected probability per writer, not a guarantee per batch.
+        sampler = WeightedRandomSampler(weights, len(weights), replacement=True)
+    loaders = {part: DataLoader(data, batch_size=config['batch_size'],
+                               shuffle=part == 'train' and sampler is None,
+                               sampler=sampler if part == 'train' else None,
+                               num_workers=0, collate_fn=collate)
+               for part, data in datasets.items()}
+    return datasets, loaders
 
 
 def edit_distance(a, b):
@@ -116,13 +143,15 @@ def edit_distance(a, b):
     return previous[-1]
 
 
-def run_epoch(model, loader, device, characters, writers, optimizer=None):
+def run_epoch(model, loader, device, characters, writers, optimizer=None, label_smoothing=0.0):
     training = optimizer is not None
     model.train(training)
     char_ids = {c: i + 1 for i, c in enumerate(characters)}
     writer_ids = {w: i for i, w in enumerate(writers)}
     total_loss = used = invalid = correct = char_errors = word_errors = chars = words = 0
     predictions = []
+    writer_totals, writer_correct = Counter(), Counter()
+    top5_correct = 0
     with torch.set_grad_enabled(training):
         for step, (sequences, rows) in enumerate(loader, 1):
             sequences = [x.to(device) for x in sequences]
@@ -157,11 +186,16 @@ def run_epoch(model, loader, device, characters, writers, optimizer=None):
                 count = len(eligible)
             else:
                 labels = torch.tensor([writer_ids[r['writer_id']] for r in rows], device=device)
-                loss = nn.functional.cross_entropy(logits, labels)
+                loss = nn.functional.cross_entropy(
+                    logits, labels, label_smoothing=label_smoothing if training else 0.0)
                 correct += int((logits.argmax(1) == labels).sum())
+                top5 = logits.topk(min(5, len(writers)), dim=1).indices
+                top5_correct += int((top5 == labels[:, None]).any(1).sum())
                 count = len(rows)
                 if not training:
                     for row, index in zip(rows, logits.argmax(1).tolist()):
+                        writer_totals[row['writer_id']] += 1
+                        writer_correct[row['writer_id']] += writers[index] == row['writer_id']
                         predictions.append({'key': row['key'], 'writer_id': row['writer_id'],
                                             'prediction': writers[index]})
             if loss is not None:
@@ -189,6 +223,9 @@ def run_epoch(model, loader, device, characters, writers, optimizer=None):
                            word_errors=word_errors, reference_words=words)
     else:
         metrics['accuracy'] = correct / used
+        metrics['top5_accuracy'] = top5_correct / used
+        if not training:
+            metrics['macro_accuracy'] = sum(writer_correct[w] / n for w, n in writer_totals.items()) / len(writer_totals)
     return metrics, predictions
 
 
@@ -205,6 +242,8 @@ def main(task):
     parser.add_argument('--check-data', action='store_true')
     args = parser.parse_args()
     config = yaml.safe_load(args.config.read_text())
+    if config.get('task', task) != task:
+        raise ValueError('This configuration is for task=' + config['task'])
     split, signature = build_split(config)
     for part in ('train', 'val'):
         rows = split[part]
@@ -221,9 +260,7 @@ def main(task):
     model = TrajectoryRecognizer(config, task, split['characters'], split['writers']).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=config['lr'], weight_decay=config['weight_decay'])
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, config['num_epochs'], eta_min=config['min_lr'])
-    datasets = {part: Lines(split[part]) for part in ('train','val')}
-    loaders = {part: DataLoader(data, batch_size=config['batch_size'], shuffle=part=='train',
-                               num_workers=0, collate_fn=collate) for part,data in datasets.items()}
+    datasets, loaders = make_loaders(config, split, task)
     start = 0; best = float('inf'); stale = 0
     if args.resume:
         ckpt = torch.load(str(args.resume), map_location='cpu', weights_only=False)
@@ -248,7 +285,8 @@ def main(task):
     try:
         for epoch in range(start, config['num_epochs']):
             print('Epoch {}/{}'.format(epoch+1, config['num_epochs']), flush=True)
-            training, _ = run_epoch(model, loaders['train'], device, split['characters'], split['writers'], optimizer)
+            training, _ = run_epoch(model, loaders['train'], device, split['characters'], split['writers'], optimizer,
+                                    label_smoothing=config.get('label_smoothing', 0.0) if task == 'writer' else 0.0)
             validation, predictions = run_epoch(model, loaders['val'], device, split['characters'], split['writers'])
             score = validation['cer'] if task == 'ocr' else 1-validation['accuracy']
             improved = score < best
