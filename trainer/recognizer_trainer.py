@@ -115,7 +115,7 @@ def collate(rows):
 
 
 def make_loaders(config, split, task):
-    augmentation = config.get('writer_augmentation') if task == 'writer' else None
+    augmentation = config.get(task + '_augmentation')
     datasets = {part: Lines(split[part], augmentation if part == 'train' else None)
                 for part in ('train', 'val')}
     sampler = None

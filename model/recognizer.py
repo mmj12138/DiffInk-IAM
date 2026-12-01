@@ -43,7 +43,8 @@ class TrajectoryRecognizer(nn.Module):
         if task == 'ocr':
             self.head = MaskedOCR(dims[-1], config['ocr_hidden_dim'],
                                   config['ocr_num_heads'], config['ocr_num_layers'],
-                                  len(characters) + 1)
+                                  len(characters) + 1,
+                                  dropout=config.get('ocr_dropout', 0.1))
         elif task == 'writer':
             self.head = StableWriter(dims[-1], len(writers),
                                      dropout=config.get('writer_dropout', 0.1))
