@@ -1,0 +1,56 @@
+# Independent three-expert local-coordinate GMM experiment.
+# Region centers/sigma in original normalized units; converted to input scale.
+in_channels: 5
+latent_dim: 384
+hidden_dims:
+- 128
+- 256
+- 384
+decoder_dims:
+- 384
+- 256
+- 128
+decoder_output_dim: 123
+num_text_embedding: 82
+trans_hidden_dim: 256
+trans_num_heads: 4
+trans_num_layers: 3
+ocr_hidden_dim: 384
+ocr_num_heads: 4
+ocr_num_layers: 3
+num_writer: 171
+style_classifier_dim: 384
+train_file: ./datas/iam_train_no_rdp_scaled/train.h5
+val_file: ./datas/iam_train_no_rdp_scaled/val.h5
+text_file: ./datas/iam_train_no_rdp_scaled/text.json
+writer_file: ./datas/iam_train_no_rdp_scaled/writers.json
+output_base: ./outputs/iam_vae_three_region
+gmm_weight: 0.1
+pen_weight: 1.0
+train_batch_size: 32
+val_batch_size: 32
+num_epochs: 60
+betas:
+- 0.9
+- 0.99
+weight_decay: 0.0001
+splits_file: ./datas/iam_train_no_rdp_scaled/splits.json
+report_file: ./datas/iam_train_no_rdp_scaled/report.json
+num_workers: 0
+seed: 42
+patience: 15
+coordinate_multiplier: 0.25
+initialize_from: ./outputs/vae/iam_no_rdp_scaled/best.pt
+val_output_base: ./outputs/iam_vae_three_region_check
+region_centers_original:
+- -40.0
+- 0.0
+- 40.0
+region_supervision_sigma_original: 10.0
+region_mixtures: 20
+backbone_lr: 1.0e-05
+head_lr: 0.0001
+gate_weight: 1.0
+xy_weight: 0.1
+continuity_weight: 0.05
+xy_beta: 0.25

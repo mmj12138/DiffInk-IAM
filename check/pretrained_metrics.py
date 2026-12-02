@@ -102,30 +102,7 @@ def audit_exports(directory, manifest):
             'samples_detail': results}
 
 
-def distance(a, b):
-    previous = list(range(len(b) + 1))
-    for i, left in enumerate(a, 1):
-        current = [i]
-        for j, right in enumerate(b, 1):
-            current.append(min(current[-1]+1, previous[j]+1, previous[j-1]+(left != right)))
-        previous = current
-    return previous[-1]
-
-
-def text_score(reference, prediction):
-    return {'reference': reference, 'prediction': prediction,
-            'character_errors': distance(reference, prediction), 'reference_characters': len(reference),
-            'word_errors': distance(reference.split(), prediction.split()),
-            'reference_words': len(reference.split())}
-
-
-def aggregate_text(values):
-    counts = {key: sum(v[key] for v in values) for key in
-              ('character_errors', 'reference_characters', 'word_errors', 'reference_words')}
-    return {'samples': len(values), **counts,
-            'exact_line_accuracy': sum(v['reference']==v['prediction'] for v in values)/len(values) if values else None,
-            'cer': counts['character_errors']/counts['reference_characters'] if counts['reference_characters'] else None,
-            'wer': counts['word_errors']/counts['reference_words'] if counts['reference_words'] else None}
+from check.text_metrics import text_score, aggregate_text, TEXT_PROTOCOL
 
 
 def validate(row, gt, generated):
@@ -380,6 +357,16 @@ def evaluate(directory, manifest, config, output, ocr=None, style=None, limit=No
 
 
 def save_report(output, rows, metadata, render_only=False, validity=None):
+    metadata = {**metadata,
+                'content': 'Primary normalized CER; normalized WER and original strict CER/WER are secondary. Spaces between words are preserved.',
+                'text_scoring': TEXT_PROTOCOL}
+    for row in rows:
+        for region in row['regions'].values():
+            if region is not None:
+                for kind in ('gt_ocr', 'generated_ocr'):
+                    if kind in region:
+                        old = region[kind]
+                        region[kind] = {**old, **text_score(old['reference'], old['prediction'])}
     summary = {'samples':len(rows),'status':'render_only'} if render_only else summarize(rows)
     if validity is not None:
         summary['validity'] = {k:v for k,v in validity.items() if k != 'samples_detail'}
@@ -390,7 +377,12 @@ def save_report(output, rows, metadata, render_only=False, validity=None):
     (output/'report.json').write_text(json.dumps(report,ensure_ascii=False,indent=2))
     page=['<!doctype html><meta charset="utf-8"><title>Frozen image evaluation</title>',
           '<style>body{font-family:system-ui;margin:24px}img{display:block;max-width:100%;max-height:180px}pre{white-space:pre-wrap}article{border-top:1px solid #aaa;padding:15px 0}</style>',
-          '<h1>Frozen image evaluation</h1><pre>'+html.escape(json.dumps(summary,indent=2))+'</pre>',
+          '<h1>Frozen image evaluation</h1>',
+          '<h2>主要内容指标：归一化 CER</h2><p>忽略大小写、标点，合并多余空格；保留词间边界。严格 CER/WER 保留在完整报告中。</p>',
+          '<table border="1" cellpadding="8"><tr><th>区域</th><th>GT 归一化 CER</th><th>输出归一化 CER</th></tr>'+''.join(
+              '<tr><td>'+name+'</td>'+''.join('<td>'+('{:.2%}'.format(summary[name][kind]['normalized_cer']) if summary[name][kind]['normalized_cer'] is not None else 'N/A')+'</td>' for kind in ('gt_ocr','generated_ocr'))+'</tr>'
+              for name in ('whole_line','generated_region') if name in summary)+'</table>',
+          '<details><summary>完整统计（含严格指标、风格和有效性）</summary><pre>'+html.escape(json.dumps(summary,indent=2))+'</pre></details>',
           '<p>Prediction: '+html.escape(metadata.get('generation', 'exported trajectory'))+
           '. The generated_* fields refer to this prediction type.</p>',
           '<details><summary>Evaluation protocol</summary><pre>'+html.escape(json.dumps(metadata,indent=2))+'</pre></details>']
@@ -408,6 +400,15 @@ def save_report(output, rows, metadata, render_only=False, validity=None):
     print('Results: '+str(output),flush=True)
 
 
+def rescore_report(directory):
+    """Reuse saved predictions; no model loading, images, GPU or network needed."""
+    report = json.loads((directory/'report.json').read_text())
+    if not report.get('samples') or 'regions' not in report['samples'][0]:
+        raise ValueError('Expected a completed pretrained-image evaluation report')
+    validity = report.get('summary', {}).get('validity')
+    save_report(directory, report['samples'], report['evaluation'], validity=validity)
+
+
 def main(argv=None):
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--input',type=Path,required=True,help='Existing DiT or deterministic VAE export directory')
@@ -416,8 +417,14 @@ def main(argv=None):
     parser.add_argument('--limit',type=int,help='Smoke test: evaluate only the first N queries; retain the full reference gallery')
     parser.add_argument('--device',default='cuda')
     parser.add_argument('--render-only',action='store_true',help='CPU preview without downloading models')
+    parser.add_argument('--rescore-only',action='store_true',help='Update saved OCR predictions with normalized CER; CPU only, no model inference')
     args=parser.parse_args(argv)
     if args.limit is not None and args.limit<1:parser.error('--limit must be positive')
+    if args.rescore_only:
+        if args.render_only or args.limit is not None or args.reference_input:
+            parser.error('--rescore-only updates the entire saved report; omit render/limit/reference arguments')
+        rescore_report(args.input)
+        return
     config=yaml.safe_load(args.config.read_text())
     if any(config[k]<1 for k in ['batch_size','reference_lines_per_writer','min_style_word_characters','max_new_tokens','num_beams']):
         raise ValueError('Configuration counts must be positive')
