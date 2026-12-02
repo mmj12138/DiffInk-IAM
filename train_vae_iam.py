@@ -20,6 +20,31 @@ from trainer.vae_trainer import train_vae_one_epoch, val_vae_one_epoch, val_vae_
 TRAINING_IMPL = "vae_trainer_ctc_exact_v1"
 
 
+def frozen_encoder_signature(model):
+    digest = hashlib.sha256()
+    for key, value in model.state_dict().items():
+        if key.startswith(('encoder.','conv_mu.','conv_logvar.')):
+            digest.update(key.encode())
+            digest.update(value.detach().cpu().contiguous().numpy().tobytes())
+    return digest.hexdigest()
+
+
+def initialize_decoder_repair(model, config):
+    """Load a complete baseline; optimize only decoder parameters."""
+    if not config.get('decoder_only',False):
+        return
+    if config.get('reconstruction_latent') != 'mu' or config.get('gmm_mean_weight',0) <= 0:
+        raise ValueError('Decoder repair needs mu reconstruction and positive gmm_mean_weight')
+    checkpoint = torch.load(config['initialize_from'], map_location='cpu', weights_only=False)
+    if not np.isclose(checkpoint.get('config',{}).get('coordinate_multiplier',1),config['coordinate_multiplier']):
+        raise ValueError('Repair initializer coordinate multiplier mismatch')
+    weights = {(k[7:] if k.startswith('module.') else k):v for k,v in checkpoint['model_state_dict'].items()}
+    model.load_state_dict(weights,strict=True)
+    model.requires_grad_(False)
+    model.decoder.requires_grad_(True)
+    model.transformer_decoder.requires_grad_(True)
+
+
 def dataset_signature(config):
     digest=hashlib.sha256()
     for field in ['text_file','writer_file','splits_file','report_file']:
@@ -48,8 +73,11 @@ def load_data(config_dict):
 
 def save_checkpoint(path,model,optimizer,scheduler,epoch,best,config,signature,stale):
     payload={'model_state_dict':model.state_dict(),'optimizer_state_dict':optimizer.state_dict(),
-             'scheduler_state_dict':scheduler.state_dict(),'epoch':epoch,'best_val_reconstruction':best,
+             'scheduler_state_dict':scheduler.state_dict(),'epoch':epoch,
+             'best_val_reconstruction':best if config.get('checkpoint_metric','reconstruction')=='reconstruction' else None,
              'config':config,'dataset_signature':signature,'stale_epochs':stale,
+             'best_val_score':best,'checkpoint_metric':config.get('checkpoint_metric','reconstruction'),
+             'frozen_encoder_sha256':frozen_encoder_signature(model) if config.get('decoder_only') else None,
              'training_impl':TRAINING_IMPL,
              'torch_rng':torch.get_rng_state(),'cuda_rng':torch.cuda.get_rng_state_all(),
              'numpy_rng':np.random.get_state(),'python_rng':random.getstate()}
@@ -85,6 +113,12 @@ def train_vae(config_path, resume=None):
 
     # === Load config and datasets ===
     config_dict = load_config_from_yaml(config_path)
+    if config_dict.get('decoder_only'):
+        initializer = Path(config_dict['initialize_from'])
+        digest = hashlib.sha256()
+        with initializer.open('rb') as f:
+            for block in iter(lambda:f.read(1024*1024),b''):digest.update(block)
+        config_dict['initialize_checkpoint_sha256'] = digest.hexdigest()
     train_loader, val_loader, config_dict = load_data(config_dict)
     config = ModelConfig(config_dict)
     signature = dataset_signature(config_dict)
@@ -93,6 +127,8 @@ def train_vae(config_path, resume=None):
     # === Initialize, using the same seed helper as the DDP entry ===
     set_seed(config_dict.get('seed', 42))
     vae = VAE(config).to(device)
+    initialize_decoder_repair(vae,config_dict)
+    frozen_signature = frozen_encoder_signature(vae) if config_dict.get('decoder_only') else None
 
     # === Optimizer and scheduler ===
     config_dict['warmup_steps'] = max(1, int(
@@ -112,7 +148,9 @@ def train_vae(config_path, resume=None):
             raise ValueError('Resume dataset/config mismatch; use the original run config and prepared data')
         vae.load_state_dict(ckpt['model_state_dict'],strict=True)
         optimizer.load_state_dict(ckpt['optimizer_state_dict']);scheduler.load_state_dict(ckpt['scheduler_state_dict'])
-        start=ckpt['epoch'];best=ckpt['best_val_reconstruction'];stale=ckpt.get('stale_epochs',0)
+        start=ckpt['epoch'];best=ckpt.get('best_val_score',ckpt['best_val_reconstruction']);stale=ckpt.get('stale_epochs',0)
+        if frozen_signature and (frozen_encoder_signature(vae)!=frozen_signature or ckpt.get('frozen_encoder_sha256')!=frozen_signature):
+            raise ValueError('Repair checkpoint modified the frozen encoder')
         torch.set_rng_state(ckpt['torch_rng']);torch.cuda.set_rng_state_all(ckpt['cuda_rng'])
         np.random.set_state(ckpt['numpy_rng']);random.setstate(ckpt['python_rng'])
         output=resume.resolve().parent.parent
@@ -129,8 +167,11 @@ def train_vae(config_path, resume=None):
         if not training['updated_batches']:
             raise FloatingPointError('Original trainer skipped all updates in this epoch')
         validation=val_vae_one_epoch(vae,config,val_loader,device)
-        improved=validation['reconstruction']<best
-        if improved:best=validation['reconstruction'];stale=0
+        if frozen_signature and frozen_encoder_signature(vae)!=frozen_signature:
+            raise RuntimeError('Frozen encoder changed during decoder repair')
+        score=validation[config_dict.get('checkpoint_metric','reconstruction')]
+        improved=score<best
+        if improved:best=score;stale=0
         else:stale+=1
         record={'epoch':epoch+1,'train':training,'val':validation,'lr':optimizer.param_groups[0]['lr']}
         with (output/'history.jsonl').open('a') as f:f.write(json.dumps(record)+'\n')
@@ -142,7 +183,7 @@ def train_vae(config_path, resume=None):
             with torch.random.fork_rng(devices=[torch.cuda.current_device()]):
                 val_vae_one_batch(vae,val_loader,epoch,device,str(output/f'preview_epoch_{epoch+1:03d}'))
         if stale>=config_dict['patience']:
-            print(f'Early stopping after {stale} epochs without validation reconstruction improvement',flush=True);break
+            print(f'Early stopping after {stale} epochs without validation {config_dict.get("checkpoint_metric","reconstruction")} improvement',flush=True);break
     train_loader.dataset.hf.close()
     val_loader.dataset.hf.close()
 

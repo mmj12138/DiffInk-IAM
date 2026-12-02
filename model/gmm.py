@@ -5,6 +5,19 @@ import torch.nn.functional as F
 
 INF_MIN = 1e-8
 
+
+def selected_mean_loss(pi, mu1, mu2, target_x, target_y, mask, beta=0.25):
+    """Direct supervision of the same highest-weight means used by evaluation.
+
+    Independent of sigma: a broad Gaussian must not hide displaced coordinates.
+    Opt-in auxiliary objective; the original mixture NLL remains unchanged.
+    """
+    index = pi.argmax(dim=1, keepdim=True)
+    selected = torch.cat((mu1.gather(1,index), mu2.gather(1,index)), dim=1)
+    target = torch.cat((target_x,target_y), dim=1)
+    error = F.smooth_l1_loss(selected,target,reduction='none',beta=beta).mean(1)
+    return (error*mask).sum()/mask.sum().clamp_min(1)
+
 class FocalLoss(nn.Module):
     def __init__(self, gamma=2.0, reduction='mean'):
         super().__init__()

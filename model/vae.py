@@ -64,7 +64,10 @@ class VAE(nn.Module):
     def forward(self, data, pad_mask, labels, writer_labels, get_ctc_loss=True, get_style_loss=True):
         # encoder and decode
         z, mu, logvar = self.encode(data)
-        decoded = self.decoder(z)
+        # Decoder repair can target deterministic mu inference while keeping
+        # the encoder and latent distribution frozen. Default remains z.
+        decode_latent = mu if getattr(self.config, 'reconstruction_latent', 'z') == 'mu' else z
+        decoded = self.decoder(decode_latent)
         output = self.transformer_decoder(decoded)
 
         # ocr loss and kl loss
@@ -152,7 +155,7 @@ class VAE(nn.Module):
     @torch.no_grad()
     def val(self, data):
         z, mu, logvar = self.encode(data)
-        decoded = self.decoder(z)
+        decoded = self.decoder(mu if getattr(self.config,'reconstruction_latent','z')=='mu' else z)
         output = self.transformer_decoder(decoded)
 
         return output

@@ -6,7 +6,7 @@ import torch.nn.functional as F
 from tqdm import tqdm
 import numpy as np
 
-from model.gmm import get_mixture_coef, get_mixture_coef_max, get_loss, sample_from_params
+from model.gmm import get_mixture_coef, get_mixture_coef_max, get_loss, sample_from_params, selected_mean_loss
 from utils.visual import plot_line_cv2
 from utils.mask import downsample_mask
 from utils.ddp import reduce_loss, is_main_process, ddp_print, ddp_log_to_wandb
@@ -24,8 +24,9 @@ def train_vae_one_epoch(vae, config, train_loader, optimizer, scheduler, epoch, 
     get_ctc_loss = ctc_weight != 0
     get_style_loss = style_weight != 0
 
-    # Reporting only: retain the original forward, losses and update steps.
-    epoch_metrics = {name: 0.0 for name in ('total', 'reconstruction', 'gmm', 'pen', 'kl', 'ctc', 'style')}
+    # The coordinate auxiliary term defaults to zero for original training.
+    xy_weight = getattr(config, 'gmm_mean_weight', 0.0)
+    epoch_metrics = {name: 0.0 for name in ('total', 'reconstruction', 'gmm', 'pen', 'kl', 'ctc', 'style', 'xy_mean')}
     sample_count = ctc_valid_count = ctc_invalid_count = updated_batches = skipped_batches = 0
     steps_per_epoch = len(train_loader)
     for i, batch in tqdm(enumerate(train_loader), desc=f"Epoch {epoch + 1}", unit="batch"):
@@ -54,11 +55,15 @@ def train_vae_one_epoch(vae, config, train_loader, optimizer, scheduler, epoch, 
 
         gmm_loss = (loss_d * mask).sum() / mask.sum()
         ce_loss = loss_c
+        xy_mean = selected_mean_loss(pi,mu1,mu2,x_true,y_true,mask,
+                                    beta=getattr(config,'gmm_mean_beta',.25))
         kl_loss = kl_loss.mean()
         ctc_loss = ctc_loss.mean()
         style_loss = style_loss.mean()
 
         total_loss = gmm_loss * gmm_weight + ce_loss * pen_weight + kl_loss * kl_weight
+        if xy_weight:
+            total_loss += xy_mean * xy_weight
 
         if ctc_weight != 0:
             total_loss += ctc_loss * ctc_weight
@@ -111,7 +116,7 @@ def train_vae_one_epoch(vae, config, train_loader, optimizer, scheduler, epoch, 
         current_lr = optimizer.param_groups[0]["lr"]
         batch_size = data.size(0)
         values = dict(total=total_loss, reconstruction=gmm_loss*gmm_weight+ce_loss*pen_weight,
-                      gmm=gmm_loss, pen=ce_loss, kl=kl_loss, ctc=ctc_loss, style=style_loss)
+                      gmm=gmm_loss, pen=ce_loss, kl=kl_loss, ctc=ctc_loss, style=style_loss, xy_mean=xy_mean)
         for name, value in values.items():
             epoch_metrics[name] += float(value.detach()) * batch_size
         sample_count += batch_size
@@ -176,7 +181,7 @@ def train_vae_one_epoch(vae, config, train_loader, optimizer, scheduler, epoch, 
 def val_vae_one_epoch(model, config, val_loader, device):
     """Full validation using the same original VAE/GMM losses; no writer loss for unseen authors."""
     model.eval()
-    totals = {name: 0.0 for name in ('total', 'reconstruction', 'gmm', 'pen', 'kl', 'ctc', 'style')}
+    totals = {name: 0.0 for name in ('total', 'reconstruction', 'gmm', 'pen', 'kl', 'ctc', 'style', 'xy_mean')}
     samples = valid_count = invalid_count = 0
     for data, mask, labels, _, _ in tqdm(val_loader, desc='validation', unit='batch'):
         data, mask, labels = data.to(device), mask.to(device), labels.to(device)
@@ -188,12 +193,16 @@ def val_vae_one_epoch(model, config, val_loader, device):
         loss_d, loss_c = get_loss(pi, mx, my, sx, sy, corr, pen, logits,
                                   data[:, :1], data[:, 1:2], data[:, 2:])
         gmm = (loss_d*mask).sum()/mask.sum()
+        xy_mean = selected_mean_loss(pi,mx,my,data[:,:1],data[:,1:2],mask,
+                                    beta=getattr(config,'gmm_mean_beta',.25))
         reconstruction = gmm*config.gmm_weight+loss_c*config.pen_weight
         total = reconstruction+kl.mean()*config.kl_weight+ctc.mean()*config.ctc_weight
+        if getattr(config,'gmm_mean_weight',0.0):
+            total += xy_mean*config.gmm_mean_weight
         if not torch.isfinite(total):
             raise FloatingPointError('Non-finite original VAE validation loss')
         values = dict(total=total, reconstruction=reconstruction, gmm=gmm, pen=loss_c,
-                      kl=kl.mean(), ctc=ctc.mean(), style=total.new_zeros(()))
+                      kl=kl.mean(), ctc=ctc.mean(), style=total.new_zeros(()), xy_mean=xy_mean)
         size = data.size(0)
         for name, value in values.items():
             totals[name] += float(value)*size
@@ -242,7 +251,16 @@ def val_vae_one_batch(model, val_loader, epoch, device, save_path):
                 ]
 
                 # 生成样本
-                recon = sample_from_params(params, temp=0.1, max_seq_len=seq_len, greedy=True) # T 5
+                if getattr(model.config,'decoder_only',False):
+                    # Repair previews must match mu/argmax evaluation, rather
+                    # than sampling a mixture component at every point.
+                    index=pi[i,:,:seq_len].argmax(0,keepdim=True)
+                    xy=torch.stack((mu1[i,:,:seq_len].gather(0,index)[0],
+                                    mu2[i,:,:seq_len].gather(0,index)[0]),1)
+                    states=F.one_hot(pen[i,:,:seq_len].argmax(0),3)
+                    recon=torch.cat((xy,states),1).cpu().numpy()
+                else:
+                    recon = sample_from_params(params, temp=0.1, max_seq_len=seq_len, greedy=True) # T 5
                 plot_line_cv2(data[i], save_path=f"{save_path}/gt_{p}_{i}.png", canvas_height=256, padding=20, line_thickness=2)
                 plot_line_cv2(recon, save_path=f"{save_path}/recon_{p}_{i}.png", canvas_height=256, padding=20, line_thickness=2)
 
