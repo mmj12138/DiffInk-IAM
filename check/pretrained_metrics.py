@@ -1,0 +1,353 @@
+"""Frozen image OCR and writer retrieval on complete exported DiT trajectories.
+
+Sources: microsoft/trocr-base-handwritten and koninik/DiffusionPen (MIT).
+DiffusionPen: mobilenetv2_100, RGB [-1,1], 64x256 word images, max pooling
+as in its train.py inference. Aspect-preserving word fitting and GT-boundary
+word cuts are explicit adaptations, not the paper's original benchmark.
+"""
+import argparse
+from collections import defaultdict
+import hashlib
+import html
+import json
+from pathlib import Path
+import re
+import tempfile
+
+import numpy as np
+from PIL import Image, ImageDraw
+import torch
+import torch.nn.functional as F
+import yaml
+
+
+def distance(a, b):
+    previous = list(range(len(b) + 1))
+    for i, left in enumerate(a, 1):
+        current = [i]
+        for j, right in enumerate(b, 1):
+            current.append(min(current[-1]+1, previous[j]+1, previous[j-1]+(left != right)))
+        previous = current
+    return previous[-1]
+
+
+def text_score(reference, prediction):
+    return {'reference': reference, 'prediction': prediction,
+            'character_errors': distance(reference, prediction), 'reference_characters': len(reference),
+            'word_errors': distance(reference.split(), prediction.split()),
+            'reference_words': len(reference.split())}
+
+
+def aggregate_text(values):
+    counts = {key: sum(v[key] for v in values) for key in
+              ('character_errors', 'reference_characters', 'word_errors', 'reference_words')}
+    return {'samples': len(values), **counts,
+            'exact_line_accuracy': sum(v['reference']==v['prediction'] for v in values)/len(values) if values else None,
+            'cer': counts['character_errors']/counts['reference_characters'] if counts['reference_characters'] else None,
+            'wer': counts['word_errors']/counts['reference_words'] if counts['reference_words'] else None}
+
+
+def validate(row, gt, generated):
+    if gt.shape != generated.shape or gt.shape != (row['points'], 5):
+        raise ValueError('Incomplete or mismatched trajectory: ' + row['key'])
+    if not np.isfinite(gt).all() or not np.isfinite(generated).all():
+        raise ValueError('Non-finite trajectory: ' + row['key'])
+    ends = np.asarray(row['char_points_idx'])
+    if (len(ends) != len(row['text']) or not len(ends) or ends[0] < 0
+            or ends[-1] != len(gt) or np.any(np.diff(ends) < 0)):
+        raise ValueError('Invalid character boundaries: ' + row['key'])
+
+
+def suffix_start(row, ratio):
+    # Skip retained latent blocks, then start at a complete whitespace word.
+    if not 0 < ratio < 1:
+        raise ValueError('Expected a prefix ratio strictly between 0 and 1')
+    ends = row['char_points_idx']
+    count = max(1, round(len(row['text']) * ratio))
+    effective = min(((int(ends[count-1])+7)//8)*8, row['points'])
+    starts = [0] + ends[:-1]
+    for word in re.finditer(r'\S+', row['text']):
+        if starts[word.start()] >= effective:
+            return word.start(), int(starts[word.start()])
+    return len(row['text']), row['points']
+
+
+def render(sequence, scale=None, height=96, margin=8):
+    """Black strokes, y-up -> image y-down; all points retained, no jump filter."""
+    if not len(sequence):
+        raise ValueError('Cannot render an empty trajectory')
+    xy = np.asarray(sequence[:, :2], dtype=float)
+    lo, hi = xy.min(0), xy.max(0)
+    span = np.maximum(hi-lo, 1e-6)
+    scale = (height-2*margin)/span[1] if scale is None else scale
+    # Isotropic fit only, never clip a long or deformed trajectory.
+    scale = min(scale, 4080/span[0], 1008/span[1])
+    size = tuple(np.maximum(2*margin+1, np.ceil(span*scale+2*margin)).astype(int))
+    zoom = 3
+    image = Image.new('RGB', (size[0]*zoom, size[1]*zoom), 'white')
+    draw = ImageDraw.Draw(image)
+    points = np.column_stack((margin+(xy[:,0]-lo[0])*scale, margin+(hi[1]-xy[:,1])*scale))*zoom
+    width = 2*zoom
+    for i, point in enumerate(points):
+        x,y = point
+        if i+1 < len(points) and np.argmax(sequence[i,2:]) == 0:
+            draw.line([tuple(point), tuple(points[i+1])], fill='black', width=width)
+        else:
+            draw.ellipse((x-width/2,y-width/2,x+width/2,y+width/2),fill='black')
+    return image.resize(size, Image.Resampling.LANCZOS)
+
+
+def render_pair(gt, generated):
+    scale = 80/max(float(np.ptp(gt[:,1])), 1e-6)
+    for curve in (gt, generated):
+        span = np.maximum(np.ptp(curve[:,:2], axis=0), 1e-6)
+        scale = min(scale, 4080/span[0], 1008/span[1])
+    return render(gt, scale), render(generated, scale)
+
+
+def style_word_images(sequence, row, start_character, minimum):
+    starts = [0] + row['char_points_idx'][:-1]
+    images = []
+    for word in re.finditer(r'\S+', row['text']):
+        if word.start() < start_character or sum(c.isalnum() for c in word.group()) < minimum:
+            continue
+        a,b = int(starts[word.start()]), int(row['char_points_idx'][word.end()-1])
+        if b <= a:
+            continue
+        image = render(sequence[a:b], height=64, margin=4)
+        fit = min(224/image.width, 48/image.height)
+        size = (max(1, round(image.width*fit)), max(1, round(image.height*fit)))
+        image = image.resize(size, Image.Resampling.LANCZOS)
+        canvas = Image.new('RGB', (256,64), 'white')
+        canvas.paste(image, ((256-size[0])//2,(64-size[1])//2))
+        images.append(canvas)
+    return images
+
+
+class TrOCR:
+    def __init__(self, config, device):
+        from transformers import TrOCRProcessor, VisionEncoderDecoderModel
+        self.config, self.device = config, device
+        self.processor = TrOCRProcessor.from_pretrained(
+            config['ocr_model'], revision=config['ocr_revision'], clean_up_tokenization_spaces=False)
+        self.model = VisionEncoderDecoderModel.from_pretrained(
+            config['ocr_model'], revision=config['ocr_revision']).to(device).eval().requires_grad_(False)
+
+    @torch.inference_mode()
+    def recognize(self, images):
+        results = []
+        for start in range(0,len(images),self.config['batch_size']):
+            pixels = self.processor(images=images[start:start+self.config['batch_size']], return_tensors='pt').pixel_values.to(self.device)
+            ids = self.model.generate(pixels, num_beams=self.config['num_beams'],
+                                      max_new_tokens=self.config['max_new_tokens'], use_cache=True)
+            eos = self.model.generation_config.eos_token_id
+            eos_ids = {eos} if isinstance(eos, int) else set(eos or [])
+            for output in ids:
+                # TrOCR starts with EOS as decoder-start: only inspect tokens after it.
+                if not eos_ids.intersection(output[1:].tolist()):
+                    raise ValueError('TrOCR output hit token limit; increase max_new_tokens before scoring')
+            results.extend(self.processor.batch_decode(
+                ids, skip_special_tokens=True, clean_up_tokenization_spaces=False))
+        return results
+
+
+class DiffusionPenStyle:
+    def __init__(self, config, device):
+        from huggingface_hub import hf_hub_download
+        import timm
+        self.device, self.config = device, config
+        self.model = timm.create_model('mobilenetv2_100', pretrained=False,
+                                      num_classes=0, global_pool='max')
+        path = hf_hub_download(config['style_repo'], config['style_file'], revision=config['style_revision'])
+        state = torch.load(path, map_location='cpu', weights_only=True)
+        unexpected = set(state) - {'classifier.weight','classifier.bias'} - {'model.'+k for k in self.model.state_dict()}
+        if unexpected:
+            raise ValueError('Unexpected style checkpoint keys: ' + str(unexpected))
+        backbone = {k[len('model.'):]:v for k,v in state.items() if k.startswith('model.')}
+        self.model.load_state_dict(backbone, strict=True)  # no random unmatched backbone
+        self.sha256 = hashlib.sha256(Path(path).read_bytes()).hexdigest()
+        self.model.to(device).eval().requires_grad_(False)
+
+    @torch.inference_mode()
+    def embed(self, images):
+        if not images:
+            return None
+        features = []
+        for start in range(0,len(images),self.config['batch_size']):
+            data = np.stack([np.asarray(im,dtype=np.float32).transpose(2,0,1)/127.5-1
+                             for im in images[start:start+self.config['batch_size']]])
+            x = torch.from_numpy(data).to(self.device)
+            features.append(F.normalize(self.model(x),dim=1).cpu())
+        value = F.normalize(torch.cat(features).mean(0),dim=0)
+        if not torch.isfinite(value).all() or value.norm() < 1e-8:
+            raise ValueError('Invalid style embedding')
+        return value
+
+
+def retrieval(query, candidates, target):
+    if query is None:
+        return {'status':'no_complete_style_words'}
+    if target not in candidates or len(candidates)<2:
+        return {'status':'insufficient_reference_gallery','candidate_writers':len(candidates)}
+    labels = sorted(candidates)
+    similarities = torch.stack([torch.dot(query,candidates[w]) for w in labels])
+    order = similarities.argsort(descending=True).tolist()
+    rank = next(i+1 for i,j in enumerate(order) if labels[j]==target)
+    return {'status':'ok','candidate_writers':len(labels),'rank':rank,
+            'top1_correct':rank==1,'top5_correct':rank<=min(5,len(labels)),
+            'target_cosine':float(similarities[labels.index(target)]),
+            'top5_writers':[labels[j] for j in order[:5]]}
+
+
+def summarize(rows):
+    result = {'samples':len(rows),
+              'no_complete_generated_word_samples':sum(r['regions']['generated_region'] is None for r in rows)}
+    for region in ('whole_line','generated_region'):
+        values = [a['regions'][region] for a in rows if a['regions'][region] is not None]
+        summary = {'samples':len(values)}
+        for name in ('gt_ocr','generated_ocr'):
+            summary[name] = aggregate_text([v[name] for v in values])
+        for name in ('gt_style','generated_style'):
+            valid = [v[name] for v in values if v[name]['status']=='ok']
+            summary[name] = {'evaluated_samples':len(valid),'skipped_samples':len(values)-len(valid),
+                'top1_accuracy':sum(v['top1_correct'] for v in valid)/len(valid) if valid else None,
+                'top5_accuracy':sum(v['top5_correct'] for v in valid)/len(valid) if valid else None,
+                'target_cosine_mean':sum(v['target_cosine'] for v in valid)/len(valid) if valid else None}
+        result[region] = summary
+    return result
+
+
+def evaluate(directory, manifest, config, output, ocr=None, style=None, limit=None):
+    sources = manifest['samples']
+    if len({r['key'] for r in sources}) != len(sources):
+        raise ValueError('Duplicate manifest keys')
+    grouped = defaultdict(list)
+    for source in sources:
+        grouped[source['writer_id']].append(source)
+    for items in grouped.values():
+        items.sort(key=lambda a:a['key'])
+    cached = {}
+    def read(source):
+        gt = np.load(directory/source['gt_npy'], allow_pickle=False)
+        generated = np.load(directory/source['recon_npy'], allow_pickle=False)
+        validate(source,gt,generated)
+        return gt, generated
+    def gt_feature(source):
+        if source['key'] not in cached:
+            gt,_ = read(source)
+            cached[source['key']] = style.embed(style_word_images(gt,source,0,config['min_style_word_characters']))
+        return cached[source['key']]
+    output.mkdir(parents=True,exist_ok=True)
+    images_dir = output/'images'; images_dir.mkdir(exist_ok=True)
+    rows = []
+    for source in sources[:limit] if limit is not None else sources:
+        gt,generated = read(source)
+        char_start, point_start = suffix_start(source,manifest.get('prefix_ratio',.3))
+        candidates, reference_keys = {}, {}
+        if style is not None:
+            for writer,items in grouped.items():
+                selected,keys = [],[]
+                for item in items:
+                    if item['key']==source['key'] or item['text']==source['text']:
+                        continue
+                    feature = gt_feature(item)
+                    if feature is not None:
+                        selected.append(feature);keys.append(item['key'])
+                    if len(selected)>=config['reference_lines_per_writer']:
+                        break
+                if selected:
+                    candidates[writer] = F.normalize(torch.stack(selected).mean(0),dim=0)
+                    reference_keys[writer] = keys
+        regions = {}
+        for region,start,text_start in [('whole_line',0,0),('generated_region',point_start,char_start)]:
+            if start >= len(gt):
+                regions[region] = None
+                continue
+            pictures = render_pair(gt[start:],generated[start:])
+            value = {'point_start':start,'character_start':text_start,'reference':source['text'][text_start:]}
+            for kind,picture in zip(('gt','generated'),pictures):
+                name = '{}_{}_{}.png'.format(source['index'],region,kind)
+                picture.save(images_dir/name);value[kind+'_image']='images/'+name
+            if ocr is not None:
+                recognized = ocr.recognize(pictures)
+                for kind,text in zip(('gt','generated'),recognized):
+                    value[kind+'_ocr']=text_score(value['reference'],text)
+            if style is not None:
+                for kind,curve in [('gt',gt),('generated',generated)]:
+                    images = style_word_images(curve,source,text_start,config['min_style_word_characters'])
+                    value[kind+'_style']=retrieval(style.embed(images),candidates,source['writer_id'])
+                    value[kind+'_style']['words']=len(images)
+            regions[region]=value
+        row={'key':source['key'],'writer_id':source['writer_id'],'text':source['text'],
+             'regions':regions,'reference_keys':reference_keys}
+        rows.append(row)
+        print('Evaluation {}/{} {}'.format(len(rows), min(limit,len(sources)) if limit else len(sources),source['key']),flush=True)
+    return rows
+
+
+def save_report(output, rows, metadata, render_only=False):
+    summary = {'samples':len(rows),'status':'render_only'} if render_only else summarize(rows)
+    report = {'summary':summary,'evaluation':metadata,'samples':rows}
+    (output/'report.json').write_text(json.dumps(report,ensure_ascii=False,indent=2))
+    page=['<!doctype html><meta charset="utf-8"><title>Frozen image evaluation</title>',
+          '<style>body{font-family:system-ui;margin:24px}img{display:block;max-width:100%;max-height:180px}pre{white-space:pre-wrap}article{border-top:1px solid #aaa;padding:15px 0}</style>',
+          '<h1>Frozen image evaluation</h1><pre>'+html.escape(json.dumps(summary,indent=2))+'</pre>',
+          '<details><summary>Evaluation protocol</summary><pre>'+html.escape(json.dumps(metadata,indent=2))+'</pre></details>']
+    for row in rows:
+        page.append('<article><h2>'+html.escape(row['key']+' — '+row['text'])+'</h2>')
+        for name,region in row['regions'].items():
+            if region is None:continue
+            page.append('<h3>'+name+'</h3>')
+            for kind in ('gt','generated'):
+                page.append('<p>'+kind+'</p><img src="'+region[kind+'_image']+'">')
+            page.append('<pre>'+html.escape(json.dumps(region,ensure_ascii=False,indent=2))+'</pre>')
+        page.append('</article>')
+    (output/'index.html').write_text('\n'.join(page))
+    print(json.dumps(summary,indent=2),flush=True)
+    print('Results: '+str(output),flush=True)
+
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--input',type=Path,required=True,help='DiT output containing source_samples.json and complete NPYs')
+    parser.add_argument('--config',type=Path,default=Path('configs/pretrained_iam_eval.yaml'))
+    parser.add_argument('--limit',type=int,help='Smoke test: evaluate only the first N queries; retain the full reference gallery')
+    parser.add_argument('--device',default='cuda')
+    parser.add_argument('--render-only',action='store_true',help='CPU preview without downloading models')
+    args=parser.parse_args()
+    if args.limit is not None and args.limit<1:parser.error('--limit must be positive')
+    config=yaml.safe_load(args.config.read_text())
+    if any(config[k]<1 for k in ['batch_size','reference_lines_per_writer','min_style_word_characters','max_new_tokens','num_beams']):
+        raise ValueError('Configuration counts must be positive')
+    manifest=json.loads((args.input/'source_samples.json').read_text())
+    base=Path(config['output_base']);base.mkdir(parents=True,exist_ok=True)
+    output=Path(tempfile.mkdtemp(prefix='run_',dir=str(base)))
+    (output/'config.yaml').write_text(yaml.safe_dump(config,sort_keys=False))
+    print('Output: '+str(output),flush=True)
+    ocr=style=None
+    if not args.render_only:
+        device=torch.device(args.device)
+        if device.type=='cuda' and not torch.cuda.is_available():
+            raise RuntimeError('Submit a CUDA job, or explicitly use --device cpu')
+        print('Loading frozen TrOCR (first run may download weights)...',flush=True)
+        ocr=TrOCR(config,device)
+        print('Loading frozen DiffusionPen style encoder...',flush=True)
+        style=DiffusionPenStyle(config,device)
+        print('Models loaded. Building real reference features and evaluating images...',flush=True)
+    rows=evaluate(args.input,manifest,config,output,ocr,style,args.limit)
+    metadata={'input':str(args.input.resolve()),'config':config,'generation':manifest.get('generation'),
+        'source_manifest_sha256':hashlib.sha256((args.input/'source_samples.json').read_bytes()).hexdigest(),
+        'recognizers':'Frozen pretrained image models; no VAE encoder or internal heads',
+        'content':'Case/punctuation preserved; CER includes spaces; WER whitespace tokens',
+        'suffix':'Begins at next whole word after retained prefix latent blocks; scores exclude prefix',
+        'rendering':'Black/white antialiased full strokes; joint GT/generated isotropic scale based on GT height; no distance filter or last-character crop',
+        'style':'Experimental adaptation: GT-provided word boundaries (also for generated trajectories); aspect fit to 224x48 then centered 256x64; RGB [-1,1]; MobileNetV2 max pool; normalized mean word features then line features',
+        'gallery':'Up to 5 real lines per writer (configured); excludes current key and identical full transcription; deterministic key order. Candidate count and reference keys recorded per query',
+        'scope':'Candidate writers are those in this exported dataset, not all IAM writers. GT retrieval baseline uses identical gallery',
+        'limitations':'Not a reproduction of DiffusionPen benchmark. Pretraining IAM offline vs IAM-OnDB writer/text overlap not audited. GT-boundary word cutting is unavailable for scans; scans require separate word segmentation. No claim of overlap-free benchmark.',
+        'style_weights_sha256':getattr(style,'sha256',None),
+        'sources':['https://huggingface.co/microsoft/trocr-base-handwritten','https://github.com/koninik/DiffusionPen']}
+    save_report(output,rows,metadata,args.render_only)
+
+
+if __name__=='__main__':main()

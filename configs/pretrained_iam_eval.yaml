@@ -1,0 +1,12 @@
+# Frozen image recognizers, independent of VAE/DiT weights.
+ocr_model: microsoft/trocr-base-handwritten
+ocr_revision: eaacaf452b06415df8f10bb6fad3a4c11e609406
+style_repo: konnik/DiffusionPen
+style_revision: 5636a68365001435ec76553114313c22c6f1ca07
+style_file: style_models/iam_style_diffusionpen.pth
+batch_size: 8
+num_beams: 4
+max_new_tokens: 256
+reference_lines_per_writer: 5
+min_style_word_characters: 3
+output_base: ./outputs/iam_pretrained_eval

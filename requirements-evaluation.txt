@@ -1,0 +1,8 @@
+# Extras for the existing Python 3.8 / torch 2.0 / torchvision 0.15 UBELIX env.
+# No torch/torchvision replacement; existing versions are kept.
+transformers==4.44.2
+huggingface-hub==0.24.7
+tokenizers==0.19.1
+timm==0.9.16
+sentencepiece==0.2.0
+safetensors>=0.4.1,<0.5
