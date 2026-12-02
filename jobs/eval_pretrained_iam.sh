@@ -16,4 +16,5 @@ export OMP_NUM_THREADS="${SLURM_CPUS_PER_TASK:-4}"
 export TOKENIZERS_PARALLELISM=false
 args=(--input "${INPUT:-outputs/iam_dit_prefix/step_20_cfg_1/svg_test_1jxryxwc}" --config "${CONFIG:-configs/pretrained_iam_eval.yaml}")
 if [ -n "${LIMIT:-}" ]; then args+=(--limit "$LIMIT"); fi
+if [ -n "${REFERENCE_INPUT:-}" ]; then args+=(--reference-input "$REFERENCE_INPUT"); fi
 python -u val_pretrained_iam.py "${args[@]}"

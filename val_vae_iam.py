@@ -253,8 +253,12 @@ def main():
     parser.add_argument('--sample-keys',nargs='+',help='Exact H5 sample keys, e.g. n01-023z-05.xml; preserves requested order')
     parser.add_argument('--metrics-only',action='store_true',help='Only deterministic evaluation; skip SVG/NPY and stochastic reconstructions')
     parser.add_argument('--device',choices=['cuda','cpu'],default='cuda')
+    parser.add_argument('--pretrained-eval',action='store_true',help='After exporting, run frozen TrOCR and DiffusionPen evaluation')
+    parser.add_argument('--pretrained-reference',type=Path,help='DiT export directory defining the common GT and style gallery')
     args=parser.parse_args()
     if args.max_samples is not None and args.max_samples<=0:parser.error('--max-samples must be positive')
+    if args.metrics_only and args.pretrained_eval:parser.error('--pretrained-eval requires saved NPY exports; omit --metrics-only')
+    if args.pretrained_reference and not args.pretrained_eval:parser.error('--pretrained-reference requires --pretrained-eval')
     if args.device=='cuda' and not torch.cuda.is_available():raise RuntimeError('CUDA unavailable; run inside your GPU job')
     config=yaml.safe_load(args.config.read_text())
     vocab=json.loads(Path(config['text_file']).read_text());characters=list(vocab)
@@ -310,6 +314,7 @@ def main():
             if set(text)-vocab.keys():raise ValueError(f'{key}: reference contains unknown characters')
             info=prefix_info(seq,group['char_points_idx'][:],text)
             info.update(index=index,key=key,writer_id=writer)
+            info['char_points_idx']=group['char_points_idx'][:].tolist()
             padded=((n+7)//8)*8
             data=np.tile(np.array([0,0,0,0,1],dtype=np.float32),(padded,1));data[:n]=seq
             x=torch.from_numpy(data).T.unsqueeze(0).to(args.device)
@@ -384,10 +389,29 @@ def main():
     metadata['geometry_units']='Original normalized XY units; fixed coordinate multiplier inverted before metrics/exports; GMM diagnostics remain in model units'
     if output_bounds is not None:metadata['output_bounds']=output_bounds
     (out/'report.json').write_text(json.dumps({'summary':summary,'evaluation':metadata,'coordinate_errors_by_writer':writer_coordinates,'samples':rows},ensure_ascii=False,indent=2))
+    if not args.metrics_only:
+        sources=[{'index':r['index'],'key':r['key'],'writer_id':r['writer_id'],'text':r['text'],
+                  'points':r['points'],'char_points_idx':r['char_points_idx'],
+                  'gt_npy':f'{r["index"]:03d}_gt.npy','recon_npy':f'{r["index"]:03d}_mu_argmax.npy',
+                  'recon_svg':f'{r["index"]:03d}_mu_argmax.svg',
+                  'whole_line_dtw':r['metrics']['mu_argmax']['dtw']} for r in rows]
+        (out/'source_samples.json').write_text(json.dumps({
+            'generation':'VAE deterministic mu/argmax reconstruction','prefix_ratio':.3,
+            'geometry_units':metadata['geometry_units'],'vae_checkpoint':str(checkpoint),
+            'source_h5':str(data_file),'samples':sources},ensure_ascii=False,indent=2))
     page.insert(1,'<h2>Summary</h2><pre>'+html.escape(json.dumps(summary,ensure_ascii=False,indent=2))+'</pre>')
     (out/'index.html').write_text('\n'.join(page))
     print(json.dumps(summary,ensure_ascii=False,indent=2),flush=True)
     print('Results:',out,flush=True)
+    if args.pretrained_eval:
+        # Independent image models never use the VAE latent or auxiliary heads.
+        del model,ckpt,weights,state
+        if args.device=='cuda':torch.cuda.empty_cache()
+        from check.pretrained_metrics import main as evaluate_pretrained
+        evaluation_args=['--input',str(out),'--device',args.device]
+        if args.pretrained_reference:
+            evaluation_args+=['--reference-input',str(args.pretrained_reference)]
+        evaluate_pretrained(evaluation_args)
 
 
 if __name__=='__main__':main()

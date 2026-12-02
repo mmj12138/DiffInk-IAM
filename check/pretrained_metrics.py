@@ -13,12 +13,93 @@ import json
 from pathlib import Path
 import re
 import tempfile
+import time
+import xml.etree.ElementTree as ET
 
 import numpy as np
 from PIL import Image, ImageDraw
 import torch
 import torch.nn.functional as F
 import yaml
+
+
+def load_exports(directory, reference=None):
+    """Adapt existing deterministic VAE exports, without re-running reconstruction."""
+    directory = Path(directory)
+    if (directory/'source_samples.json').exists():
+        manifest = json.loads((directory/'source_samples.json').read_text())
+        if (directory/'report.json').exists():
+            report = json.loads((directory/'report.json').read_text())
+            geometry = {r['key']: r.get('regions', {}).get('whole_line', {}).get('dtw')
+                        for r in report.get('samples', [])}
+            for row in manifest['samples']:
+                if geometry.get(row['key']):
+                    row['whole_line_dtw'] = geometry[row['key']]
+        return manifest
+    report = json.loads((directory/'report.json').read_text())
+    metadata = report.get('evaluation', {})
+    if not metadata.get('decode', '').startswith('posterior mean mu'):
+        raise ValueError('Expected deterministic mu/argmax VAE exports')
+    reference_rows = {r['key']: r for r in reference['samples']} if reference else {}
+    rows = []
+    for item in report['samples']:
+        source = reference_rows.get(item['key'])
+        if reference and source is None:
+            raise ValueError('VAE sample missing from reference: ' + item['key'])
+        for field in ('writer_id', 'text', 'points'):
+            if source is not None and source[field] != item[field]:
+                raise ValueError('VAE/reference metadata mismatch: ' + item['key'])
+        ends = source['char_points_idx'] if source else item.get('char_points_idx')
+        if ends is None:
+            raise ValueError('Old VAE report needs --reference-input for character boundaries')
+        index = item['index']
+        rows.append({'index': index, 'key': item['key'], 'writer_id': item['writer_id'],
+                     'text': item['text'], 'points': item['points'], 'char_points_idx': ends,
+                     'gt_npy': f'{index:03d}_gt.npy', 'recon_npy': f'{index:03d}_mu_argmax.npy',
+                     'recon_svg': f'{index:03d}_mu_argmax.svg',
+                     'whole_line_dtw': item['metrics']['mu_argmax']['dtw']})
+    if reference:
+        order = {r['key']: i for i,r in enumerate(reference['samples'])}
+        rows.sort(key=lambda r: order[r['key']])
+    return {'generation': 'VAE deterministic mu/argmax reconstruction',
+            'prefix_ratio': reference.get('prefix_ratio', .3) if reference else .3,
+            'geometry_units': metadata.get('geometry_units'), 'vae_checkpoint': metadata['checkpoint'],
+            'samples': rows}
+
+
+def audit_exports(directory, manifest):
+    """Structural validity only; this is not a handwriting quality score."""
+    results = []
+    for source in manifest['samples']:
+        errors = []
+        try:
+            gt = np.load(directory/source['gt_npy'], allow_pickle=False)
+            curve = np.load(directory/source['recon_npy'], allow_pickle=False)
+            validate(source, gt, curve)
+            for name, seq in [('gt', gt), ('prediction', curve)]:
+                states = seq[:,2:]
+                if not np.all((states == 0) | (states == 1)) or not np.all(states.sum(1) == 1):
+                    raise ValueError(name + ': pen states are not one-hot')
+        except (OSError, ValueError, KeyError) as error:
+            errors.append(str(error))
+        svg_error = None
+        svg = directory/source.get('recon_svg', '')
+        try:
+            root = ET.parse(svg).getroot()
+            if root.tag.split('}')[-1] != 'svg':
+                raise ValueError('Root element is not SVG')
+            if not any(e.tag.split('}')[-1] in ('path','polyline','line','circle') for e in root.iter()):
+                raise ValueError('SVG has no drawing primitives')
+        except (OSError, ValueError, ET.ParseError) as error:
+            svg_error = str(error)
+        results.append({'key': source['key'], 'trajectory_valid': not errors,
+                        'trajectory_errors': errors, 'svg_syntax_valid': svg_error is None,
+                        'svg_error': svg_error})
+    n = len(results)
+    return {'samples': n, 'trajectory_valid_fraction': sum(r['trajectory_valid'] for r in results)/n if n else None,
+            'svg_syntax_valid_fraction': sum(r['svg_syntax_valid'] for r in results)/n if n else None,
+            'scope': 'Finite nonempty matching NPY arrays, valid character endpoints and one-hot pen states; SVG parses and contains primitives. Not semantic quality, continuity, or plotter safety.',
+            'samples_detail': results}
 
 
 def distance(a, b):
@@ -217,12 +298,16 @@ def summarize(rows):
     return result
 
 
-def evaluate(directory, manifest, config, output, ocr=None, style=None, limit=None):
+def evaluate(directory, manifest, config, output, ocr=None, style=None, limit=None,
+             reference_directory=None, reference_manifest=None):
     sources = manifest['samples']
     if len({r['key'] for r in sources}) != len(sources):
         raise ValueError('Duplicate manifest keys')
+    reference_directory = reference_directory or directory
+    reference_manifest = reference_manifest or manifest
+    reference_rows = {r['key']: r for r in reference_manifest['samples']}
     grouped = defaultdict(list)
-    for source in sources:
+    for source in reference_manifest['samples']:
         grouped[source['writer_id']].append(source)
     for items in grouped.values():
         items.sort(key=lambda a:a['key'])
@@ -234,7 +319,7 @@ def evaluate(directory, manifest, config, output, ocr=None, style=None, limit=No
         return gt, generated
     def gt_feature(source):
         if source['key'] not in cached:
-            gt,_ = read(source)
+            gt = np.load(reference_directory/source['gt_npy'], allow_pickle=False)
             cached[source['key']] = style.embed(style_word_images(gt,source,0,config['min_style_word_characters']))
         return cached[source['key']]
     output.mkdir(parents=True,exist_ok=True)
@@ -242,6 +327,13 @@ def evaluate(directory, manifest, config, output, ocr=None, style=None, limit=No
     rows = []
     for source in sources[:limit] if limit is not None else sources:
         gt,generated = read(source)
+        if reference_manifest is not manifest:
+            ref = reference_rows.get(source['key'])
+            if ref is None or any(ref[k] != source[k] for k in ('writer_id','text','points','char_points_idx')):
+                raise ValueError('Query/reference mismatch: ' + source['key'])
+            ref_gt = np.load(reference_directory/ref['gt_npy'], allow_pickle=False)
+            if gt.shape != ref_gt.shape or not np.allclose(gt, ref_gt, rtol=0, atol=1e-5):
+                raise ValueError('GT coordinates differ from reference: ' + source['key'])
         char_start, point_start = suffix_start(source,manifest.get('prefix_ratio',.3))
         candidates, reference_keys = {}, {}
         if style is not None:
@@ -280,18 +372,27 @@ def evaluate(directory, manifest, config, output, ocr=None, style=None, limit=No
             regions[region]=value
         row={'key':source['key'],'writer_id':source['writer_id'],'text':source['text'],
              'regions':regions,'reference_keys':reference_keys}
+        if 'whole_line_dtw' in source:
+            row['whole_line_dtw'] = source['whole_line_dtw']
         rows.append(row)
         print('Evaluation {}/{} {}'.format(len(rows), min(limit,len(sources)) if limit else len(sources),source['key']),flush=True)
     return rows
 
 
-def save_report(output, rows, metadata, render_only=False):
+def save_report(output, rows, metadata, render_only=False, validity=None):
     summary = {'samples':len(rows),'status':'render_only'} if render_only else summarize(rows)
+    if validity is not None:
+        summary['validity'] = {k:v for k,v in validity.items() if k != 'samples_detail'}
+    geometry = [r['whole_line_dtw']['normalized'] for r in rows if 'whole_line_dtw' in r]
+    if geometry:
+        summary['existing_whole_line_dtw_mean'] = float(np.mean(geometry))
     report = {'summary':summary,'evaluation':metadata,'samples':rows}
     (output/'report.json').write_text(json.dumps(report,ensure_ascii=False,indent=2))
     page=['<!doctype html><meta charset="utf-8"><title>Frozen image evaluation</title>',
           '<style>body{font-family:system-ui;margin:24px}img{display:block;max-width:100%;max-height:180px}pre{white-space:pre-wrap}article{border-top:1px solid #aaa;padding:15px 0}</style>',
           '<h1>Frozen image evaluation</h1><pre>'+html.escape(json.dumps(summary,indent=2))+'</pre>',
+          '<p>Prediction: '+html.escape(metadata.get('generation', 'exported trajectory'))+
+          '. The generated_* fields refer to this prediction type.</p>',
           '<details><summary>Evaluation protocol</summary><pre>'+html.escape(json.dumps(metadata,indent=2))+'</pre></details>']
     for row in rows:
         page.append('<article><h2>'+html.escape(row['key']+' — '+row['text'])+'</h2>')
@@ -307,23 +408,32 @@ def save_report(output, rows, metadata, render_only=False):
     print('Results: '+str(output),flush=True)
 
 
-def main():
+def main(argv=None):
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--input',type=Path,required=True,help='DiT output containing source_samples.json and complete NPYs')
+    parser.add_argument('--input',type=Path,required=True,help='Existing DiT or deterministic VAE export directory')
+    parser.add_argument('--reference-input',type=Path,help='DiT exports defining identical GT, boundaries, query order and real reference gallery')
     parser.add_argument('--config',type=Path,default=Path('configs/pretrained_iam_eval.yaml'))
     parser.add_argument('--limit',type=int,help='Smoke test: evaluate only the first N queries; retain the full reference gallery')
     parser.add_argument('--device',default='cuda')
     parser.add_argument('--render-only',action='store_true',help='CPU preview without downloading models')
-    args=parser.parse_args()
+    args=parser.parse_args(argv)
     if args.limit is not None and args.limit<1:parser.error('--limit must be positive')
     config=yaml.safe_load(args.config.read_text())
     if any(config[k]<1 for k in ['batch_size','reference_lines_per_writer','min_style_word_characters','max_new_tokens','num_beams']):
         raise ValueError('Configuration counts must be positive')
-    manifest=json.loads((args.input/'source_samples.json').read_text())
+    reference_manifest = load_exports(args.reference_input) if args.reference_input else None
+    manifest = load_exports(args.input, reference_manifest)
+    if reference_manifest and manifest.get('prefix_ratio',.3) != reference_manifest.get('prefix_ratio',.3):
+        raise ValueError('Different prefix ratios')
     base=Path(config['output_base']);base.mkdir(parents=True,exist_ok=True)
     output=Path(tempfile.mkdtemp(prefix='run_',dir=str(base)))
     (output/'config.yaml').write_text(yaml.safe_dump(config,sort_keys=False))
     print('Output: '+str(output),flush=True)
+    validity = audit_exports(args.input, manifest)
+    (output/'validity.json').write_text(json.dumps(validity,ensure_ascii=False,indent=2))
+    if validity['trajectory_valid_fraction'] != 1:
+        raise ValueError('Invalid/incomplete trajectories; see ' + str(output/'validity.json'))
+    started = time.perf_counter()
     ocr=style=None
     if not args.render_only:
         device=torch.device(args.device)
@@ -334,9 +444,14 @@ def main():
         print('Loading frozen DiffusionPen style encoder...',flush=True)
         style=DiffusionPenStyle(config,device)
         print('Models loaded. Building real reference features and evaluating images...',flush=True)
-    rows=evaluate(args.input,manifest,config,output,ocr,style,args.limit)
+    rows=evaluate(args.input,manifest,config,output,ocr,style,args.limit,
+                  args.reference_input,reference_manifest)
+    manifest_path = args.input/('source_samples.json' if (args.input/'source_samples.json').exists() else 'report.json')
     metadata={'input':str(args.input.resolve()),'config':config,'generation':manifest.get('generation'),
-        'source_manifest_sha256':hashlib.sha256((args.input/'source_samples.json').read_bytes()).hexdigest(),
+        'source_manifest_sha256':hashlib.sha256(manifest_path.read_bytes()).hexdigest(),
+        'reference_input':str(args.reference_input.resolve()) if args.reference_input else str(args.input.resolve()),
+        'evaluation_wall_seconds_including_model_loading':time.perf_counter()-started,
+        'timing_scope':'Evaluation only; not generation latency or throughput',
         'recognizers':'Frozen pretrained image models; no VAE encoder or internal heads',
         'content':'Case/punctuation preserved; CER includes spaces; WER whitespace tokens',
         'suffix':'Begins at next whole word after retained prefix latent blocks; scores exclude prefix',
@@ -347,7 +462,7 @@ def main():
         'limitations':'Not a reproduction of DiffusionPen benchmark. Pretraining IAM offline vs IAM-OnDB writer/text overlap not audited. GT-boundary word cutting is unavailable for scans; scans require separate word segmentation. No claim of overlap-free benchmark.',
         'style_weights_sha256':getattr(style,'sha256',None),
         'sources':['https://huggingface.co/microsoft/trocr-base-handwritten','https://github.com/koninik/DiffusionPen']}
-    save_report(output,rows,metadata,args.render_only)
+    save_report(output,rows,metadata,args.render_only,validity)
 
 
 if __name__=='__main__':main()
