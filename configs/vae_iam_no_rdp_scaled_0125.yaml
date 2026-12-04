@@ -1,4 +1,6 @@
-# Original single-head VAE from scratch. Only data coordinate scale differs from the 0.25 baseline.
+# Original single-head VAE from scratch with coordinate multiplier 0.125.
+# Batch 32 OOMed on RTX4090 during backward; use 16 for the rerun.
+# Training batch now also differs from the original 0.25 baseline (32).
 in_channels: 5
 latent_dim: 384
 hidden_dims:
@@ -29,7 +31,7 @@ gmm_weight: 0.1
 pen_weight: 1.0
 ctc_weight: 1.0
 style_weight: 0.1
-train_batch_size: 32
+train_batch_size: 16
 val_batch_size: 32
 num_epochs: 100
 base_lr: 5.0e-05
