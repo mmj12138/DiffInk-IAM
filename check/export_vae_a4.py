@@ -126,7 +126,11 @@ def main():
     parser.add_argument('--pair-gap-mm',type=float,default=12)
     parser.add_argument('--stroke-width-mm',type=float,default=.3)
     parser.add_argument('--preview',action='store_true')
+    parser.add_argument('--aruco',action='store_true',help='Landscape A4 for preprinted ArUco sheets; no plotted calibration marks')
     args=parser.parse_args()
+    if args.aruco:
+        args.page_width_mm,args.page_height_mm=297,210
+        args.margin_mm=max(args.margin_mm,22)
     if args.limit is None:args.limit=len(args.sample_keys) if args.sample_keys else 3
     positives=[args.page_width_mm,args.page_height_mm,args.margin_mm,args.target_height_mm,args.stroke_width_mm]
     if not all(np.isfinite(v) and v>0 for v in positives) or args.limit<1:
@@ -141,6 +145,8 @@ def main():
     try:import reportlab
     except ImportError:parser.error('PDF dependency missing: pip install reportlab')
     if args.preview and not shutil.which('pdftoppm'):parser.error('--preview requires pdftoppm (Poppler)')
+    if args.aruco:
+        import cv2
     pairs=load_pairs(args.input,args.sample_keys,args.max_dtw,args.limit)
     # Keep each writer's selected lines together, preserving their relative order.
     # Unknown identities get separate pages rather than being assumed identical.
@@ -194,19 +200,44 @@ def main():
                 checkpoint=pair['evaluation']['checkpoint'],rejected_jump_segments=pair['rejected'][index],
                 isolated_dot_paths=isolated))
         cursor+=needed+args.pair_gap_mm
+    page_codes={}
+    if args.aruco:
+        from check.plotter_page_ids import generate_codes
+        page_codes=generate_codes([f'page_{i:03d}' for i in range(1,len(pages)+1)])
+        (args.output/'print').mkdir()
+        from check.plotter_page_ids import write_print_template
+        write_print_template(args.output/'print'/'aruco_template.pdf',args.output/'print'/'aruco_template.svg')
     for index,groups in enumerate(pages,1):
         page_id=f'page_{index:03d}'
-        for point_id,x,y in [('top_left',10,10),('top_right',width-10,10),
-                             ('bottom_left',10,height-10),('bottom_right',width-10,height-10)]:
+        for point_id,x,y in ([] if args.aruco else [('top_left',10,10),('top_right',width-10,10),
+                             ('bottom_left',10,height-10),('bottom_right',width-10,height-10)]):
             groups.append(('calibration_'+point_id,[np.array([[x-3,y],[x+3,y]]),np.array([[x,y-3],[x,y+3]])]))
             calibration.append(dict(page_id=page_id,point_id=point_id,x_mm=x,y_mm=y))
+        if args.aruco:
+            from check.plotter_page_ids import code_strokes
+            groups.append(('page_code',code_strokes(page_codes[page_id])))
         svg=args.output/'pages'/f'{page_id}.svg';pdf=svg.with_suffix('.pdf')
         svg.write_text(svg_document(width,height,groups,args.stroke_width_mm))
         ET.parse(svg)
         write_pdf(pdf,width,height,groups,args.stroke_width_mm)
-        if args.preview:subprocess.run(['pdftoppm','-singlefile','-scale-to','1800','-png',str(pdf),str(svg.with_suffix(''))],check=True)
-    write_csv(args.output/'metadata.csv',metadata);write_csv(args.output/'calibration_points.csv',calibration)
-    notes={'page_width_mm':width,'page_height_mm':height,'global_mm_per_coordinate_unit':scale,
+        if args.preview:
+            subprocess.run(['pdftoppm','-singlefile','-scale-to','1800','-png',str(pdf),str(svg.with_suffix(''))],check=True)
+            if args.aruco:
+                from PIL import Image,ImageChops
+                printed=args.output/'print'/'aruco_template'
+                subprocess.run(['pdftoppm','-singlefile','-scale-to','1800','-png',str(printed.with_suffix('.pdf')),str(printed)],check=True)
+                with Image.open(printed.with_suffix('.png')) as paper,Image.open(svg.with_suffix('.png')) as ink:
+                    ImageChops.darker(paper.convert('RGB'),ink.convert('RGB')).save(args.output/'pages'/f'{page_id}_combined.png')
+    if args.aruco:
+        for row in metadata:row['page_code']=page_codes[row['page_id']]
+    write_csv(args.output/'metadata.csv',metadata)
+    if calibration:write_csv(args.output/'calibration_points.csv',calibration)
+    notes={'registration_mode':'aruco' if args.aruco else 'crosses',
+           'page_identifier':'Plotter-drawn random 8-digit payload plus Luhn check digit' if args.aruco else None,
+           'page_codes':page_codes,
+           'page_code_policy':'Exact match only; minimum Hamming distance 3 within export; no automatic correction' if args.aruco else None,
+           'aruco':{'dictionary':'DICT_4X4_50','ids':[0,1,2,3],'size_mm':10,'margin_mm':8,'quiet_zone_mm':2} if args.aruco else None,
+           'page_width_mm':width,'page_height_mm':height,'global_mm_per_coordinate_unit':scale,
            'target_median_gt_height_mm':args.target_height_mm,'actual_median_gt_height_mm':median_height*scale,
            'coordinate_policy':'Saved original normalized XY -> fixed isotropic mm/unit scale; Y flipped downward; not calibrated physical IAM units. GT/recon share pair origin and global scale.',
            'pair_layout':'GT left/reconstruction right when two equal-width pair slots plus line_gap_mm fit; otherwise GT above/reconstruction below. Same local XY reference and global scale; no extra shrinking to force side-by-side.',
@@ -215,7 +246,7 @@ def main():
            'trajectory_policy':'Complete saved arrays; no penultimate-character cropping; column 2 connects to next point; isolated dots are 0.02 mm round-capped paths.',
            'jump_policy':'Legacy SVG rule: height 256 px, padding 20 px, integer-pixel segment distance <200; applied without character truncation. Rejected counts in metadata.csv.',
            'pdf_dependency':'reportlab; PDF and SVG use the same placed path coordinates; print at 100% actual size.',
-           'calibration_policy':'Crosses are scan-registration marks, not physical plotter-origin calibration.',
+           'calibration_policy':('Preprinted ArUco markers; SVG contains handwriting and random numeric ID paths; print/ contains identical ArUco-only sheets. Paper registration does not calibrate plotter origin.' if args.aruco else 'Crosses are scan-registration marks, not physical plotter-origin calibration.'),
            'selection_policy':'Explicit keys, or available saved VAE reconstructions below max DTW; not representative evaluation. Reconstruction defects are not repaired.',
            'missing_metadata':[{'sample_id':m['sample_id'],'fields':[k for k in ('writer_id','text','source_file') if not m[k]]} for m in metadata if any(not m[k] for k in ('writer_id','text','source_file'))],
            'pairs':len(pairs),'pages':len(pages),'requested_limit':args.limit}
