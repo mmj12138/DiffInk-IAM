@@ -1,0 +1,8 @@
+# Optional CPU-only page export and ArUco scan registration.
+# Install in a separate environment; not required for VAE/DiT training.
+numpy>=1.24,<2
+Pillow>=9
+reportlab>=4,<5
+opencv-contrib-python==4.10.0.84
+# Numeric page OCR also requires the Tesseract executable with eng.traineddata.
+# Example separate environment: conda install -c conda-forge tesseract
